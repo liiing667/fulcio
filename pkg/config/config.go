@@ -112,7 +112,8 @@ type IssuerMetadata struct {
 }
 
 type OIDCIssuer struct {
-	// The expected issuer of an OIDC token
+	// The expected issuer of an OIDC token. This is the authoritative issuer
+	// identity; the map key is only a lookup name.
 	IssuerURL string `json:"IssuerURL,omitempty" yaml:"issuer-url,omitempty"`
 	// The expected client ID of the OIDC token
 	ClientID string `json:"ClientID" yaml:"client-id,omitempty"`
@@ -174,13 +175,45 @@ func MetaRegex(issuer string) (*regexp.Regexp, error) {
 	return regexp.Compile(replaced)
 }
 
+// isCompleteIssuerURL reports whether raw is a standalone issuer URL rather
+// than a URL that merely contains an issuer in a redirect path, query
+// parameter, fragment, or userinfo component. Meta issuers are matched by
+// regular expression, so this is a defence-in-depth check to ensure that a
+// match is for the complete issuer identity and not for a substring of it.
+func isCompleteIssuerURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return false
+	}
+	if u.Host == "" || u.User != nil {
+		return false
+	}
+	return u.RawQuery == "" && u.Fragment == ""
+}
+
 // GetIssuer looks up the issuer configuration for an `issuerURL`
 // coming from an incoming OIDC token.  If no matching configuration
 // is found, then it returns `false`.
 func (fc *FulcioConfig) GetIssuer(issuerURL string) (OIDCIssuer, bool) {
-	iss, ok := fc.OIDCIssuers[issuerURL]
-	if ok {
-		return iss, ok
+	// The issuer-url field is the authoritative identity of a statically
+	// configured issuer. Match against that full, persisted identity rather
+	// than the map key, which is only a lookup name and may be a tenant
+	// prefix or another alias of the real issuer. For backwards
+	// compatibility, configuration entries that predate issuer-url use the
+	// map key as their identity.
+	for key, iss := range fc.OIDCIssuers {
+		identity := iss.IssuerURL
+		if identity == "" {
+			identity = key
+		}
+		if identity != issuerURL {
+			continue
+		}
+		iss.IssuerURL = identity
+		return iss, true
 	}
 
 	for meta, iss := range fc.MetaIssuers {
@@ -188,23 +221,51 @@ func (fc *FulcioConfig) GetIssuer(issuerURL string) (OIDCIssuer, bool) {
 		if err != nil {
 			continue // Shouldn't happen, we check parsing the config
 		}
-		if re.MatchString(issuerURL) {
-			// If it matches, then return a concrete OIDCIssuer
-			// configuration for this issuer URL.
-			return OIDCIssuer{
-				IssuerURL:             issuerURL,
-				ClientID:              iss.ClientID,
-				Type:                  iss.Type,
-				IssuerClaim:           iss.IssuerClaim,
-				SubjectDomain:         iss.SubjectDomain,
-				CIProvider:            iss.CIProvider,
-				SkipEmailVerification: iss.SkipEmailVerification,
-				CACert:                iss.CACert,
-			}, true
+		if !re.MatchString(issuerURL) || !isCompleteIssuerURL(issuerURL) || fc.isPrefixOfConfiguredIssuer(issuerURL) {
+			continue
 		}
+		// If it matches, then return the complete meta-issuer configuration,
+		// bound to the concrete issuer URL from the token.
+		iss.IssuerURL = issuerURL
+		return iss, true
 	}
 
 	return OIDCIssuer{}, false
+}
+
+// isConfiguredOIDCIssuer reports whether issuerURL is the identity of a
+// statically configured OIDC issuer. Only the persisted issuer-url (or the
+// map key for legacy configurations) is trusted; a URL synthesized from a
+// MetaIssuer wildcard is not an explicitly configured endpoint.
+func (fc *FulcioConfig) isConfiguredOIDCIssuer(issuerURL string) bool {
+	for key, iss := range fc.OIDCIssuers {
+		identity := iss.IssuerURL
+		if identity == "" {
+			identity = key
+		}
+		if identity == issuerURL {
+			return true
+		}
+	}
+	return false
+}
+
+// isPrefixOfConfiguredIssuer reports whether issuerURL is only a path prefix
+// of a statically configured issuer identity. This prevents a wildcard meta
+// issuer (for example, one ending in "/*") from accepting a tenant prefix as
+// if it were the complete workload identity that is present in the
+// configuration.
+func (fc *FulcioConfig) isPrefixOfConfiguredIssuer(issuerURL string) bool {
+	for key, iss := range fc.OIDCIssuers {
+		identity := iss.IssuerURL
+		if identity == "" {
+			identity = key
+		}
+		if len(identity) > len(issuerURL) && strings.HasPrefix(identity, issuerURL+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // GetVerifier fetches a token verifier for the given `issuerURL`
@@ -215,6 +276,11 @@ func (fc *FulcioConfig) GetVerifier(issuerURL string, opts ...InsecureOIDCConfig
 	if !ok {
 		return nil, false
 	}
+	// Always resolve against the persisted issuer identity. The lookup name
+	// supplied by the token must not select a different endpoint for
+	// discovery, caching, or verification than the one declared in the
+	// configuration.
+	issuerURL = iss.IssuerURL
 	cfg := &oidc.Config{ClientID: iss.ClientID}
 	for _, o := range opts {
 		o(cfg)
@@ -325,7 +391,7 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 	}
 
 	_, hasK8SIssuer := fc.GetIssuer(k8sIssuerURL)
-	_, isConfiguredOIDCIssuer := fc.OIDCIssuers[iss.IssuerURL]
+	isConfiguredOIDCIssuer := fc.isConfiguredOIDCIssuer(iss.IssuerURL)
 	isTrustedK8sIssuer := iss.Type == IssuerTypeKubernetes && hasK8SIssuer && (isConfiguredOIDCIssuer || iss.IssuerURL == k8sIssuerURL)
 	if isTrustedK8sIssuer {
 		// Add the Kubernetes cluster's CA to the client's CA pool
@@ -389,7 +455,11 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 
 func (fc *FulcioConfig) prepare() error {
 	fc.verifiers = make(map[string][]*verifierWithConfig, len(fc.OIDCIssuers))
-	for _, iss := range fc.OIDCIssuers {
+	for key, iss := range fc.OIDCIssuers {
+		if iss.IssuerURL == "" {
+			iss.IssuerURL = key
+			fc.OIDCIssuers[key] = iss
+		}
 		if err := fc.insertVerifier(iss); err != nil {
 			log.Logger.Errorf("error creating provider for issuer URL %q: %v", iss.IssuerURL, err)
 			continue

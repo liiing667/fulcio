@@ -256,6 +256,206 @@ func TestMetaURLs(t *testing.T) {
 	}
 }
 
+func TestGetIssuerUsesCompleteConfiguredIdentity(t *testing.T) {
+	const (
+		tenantPrefix = "https://oidc.prod-aks.azure.com/ffffffff-eeee-dddd-cccc-bbbbbbbbbbb0"
+		workload     = tenantPrefix + "/ffffffff-eeee-dddd-cccc-bbbbbbbbbbb0"
+	)
+	fc := &FulcioConfig{
+		OIDCIssuers: map[string]OIDCIssuer{
+			// The map key is only a lookup name. The full issuer-url is the
+			// identity that may be trusted.
+			tenantPrefix: {
+				IssuerURL: workload,
+				ClientID:  "sigstore",
+				Type:      IssuerTypeKubernetes,
+			},
+		},
+	}
+
+	got, ok := fc.GetIssuer(workload)
+	if !ok {
+		t.Fatal("expected the complete configured issuer identity to match")
+	}
+	if got.IssuerURL != workload {
+		t.Fatalf("expected issuer URL %q, got %q", workload, got.IssuerURL)
+	}
+	if _, ok := fc.GetIssuer(tenantPrefix); ok {
+		t.Fatal("a tenant prefix must not be accepted as a complete configured issuer identity")
+	}
+
+	// Configurations that predate the issuer-url field continue to use the
+	// map key as the issuer identity.
+	legacy := &FulcioConfig{
+		OIDCIssuers: map[string]OIDCIssuer{
+			workload: {
+				ClientID: "sigstore",
+			},
+		},
+	}
+	got, ok = legacy.GetIssuer(workload)
+	if !ok {
+		t.Fatal("expected legacy map-key issuer identity to match")
+	}
+	if got.IssuerURL != workload {
+		t.Fatalf("expected legacy issuer URL %q, got %q", workload, got.IssuerURL)
+	}
+}
+
+func TestGetIssuerRejectsIssuerInQueryOrRedirect(t *testing.T) {
+	const realIssuer = "https://oidc.eks.us-west-2.amazonaws.com/id/B02C93B6A2D30341AD01E1B6D48164CB"
+	fc := &FulcioConfig{
+		MetaIssuers: map[string]OIDCIssuer{
+			"https://oidc.eks.*.amazonaws.com/id/*": {
+				ClientID: "sigstore",
+				Type:     IssuerTypeKubernetes,
+			},
+		},
+	}
+
+	if _, ok := fc.GetIssuer(realIssuer); !ok {
+		t.Fatal("expected the complete issuer URL to match the meta issuer")
+	}
+
+	for _, issuer := range []string{
+		"http://localhost?issuer=" + realIssuer,
+		"http://localhost/redirect/" + realIssuer,
+		"http://localhost#" + realIssuer,
+	} {
+		if _, ok := fc.GetIssuer(issuer); ok {
+			t.Errorf("issuer %q must not be trusted merely because it contains a trusted issuer", issuer)
+		}
+	}
+}
+
+func TestMetaIssuerRejectsPrefixOfConfiguredIssuer(t *testing.T) {
+	const (
+		tenantPrefix = "https://oidc.prod-aks.azure.com/ffffffff-eeee-dddd-cccc-bbbbbbbbbbb0"
+		workload     = tenantPrefix + "/ffffffff-eeee-dddd-cccc-bbbbbbbbbbb0"
+	)
+	fc := &FulcioConfig{
+		OIDCIssuers: map[string]OIDCIssuer{
+			workload: {
+				IssuerURL: workload,
+				ClientID:  "sigstore",
+				Type:      IssuerTypeKubernetes,
+			},
+		},
+		MetaIssuers: map[string]OIDCIssuer{
+			// A broad wildcard must not turn the tenant prefix of the
+			// explicitly configured workload into a trusted identity.
+			"https://oidc.prod-aks.azure.com/*": {
+				ClientID: "sigstore",
+				Type:     IssuerTypeKubernetes,
+			},
+		},
+	}
+
+	if _, ok := fc.GetIssuer(tenantPrefix); ok {
+		t.Fatal("tenant prefix of a configured workload must not match a meta issuer")
+	}
+	if _, ok := fc.GetIssuer(workload); !ok {
+		t.Fatal("expected the complete configured workload to match")
+	}
+	if _, ok := fc.GetIssuer("https://oidc.prod-aks.azure.com/another-workload"); !ok {
+		t.Fatal("expected unrelated meta issuer URL to match")
+	}
+}
+
+func TestGetIssuerRejectsMetaURLWithQueryOrFragment(t *testing.T) {
+	// Even if a meta-issuer pattern itself accepts a query or fragment, the
+	// matched value is not a complete issuer identity.
+	fc := &FulcioConfig{
+		MetaIssuers: map[string]OIDCIssuer{
+			"https://example.com/*?issuer=*": {
+				ClientID: "sigstore",
+				Type:     IssuerTypeURI,
+			},
+			"https://example.com/*#*": {
+				ClientID: "sigstore",
+				Type:     IssuerTypeURI,
+			},
+		},
+	}
+
+	for _, issuer := range []string{
+		"https://example.com/foo?issuer=bar",
+		"https://example.com/foo#bar",
+	} {
+		if _, ok := fc.GetIssuer(issuer); ok {
+			t.Errorf("issuer %q must not be accepted as a complete issuer identity", issuer)
+		}
+	}
+}
+
+func TestShippedConfigRejectsAKSTenantPrefix(t *testing.T) {
+	b, err := os.ReadFile("../../config/identity/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseConfig(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const tenantPrefix = "https://oidc.prod-aks.azure.com/ffffffff-eeee-dddd-cccc-bbbbbbbbbbb0"
+	for _, issuer := range []string{tenantPrefix, tenantPrefix + "/"} {
+		if _, ok := cfg.GetIssuer(issuer); ok {
+			t.Errorf("shipped configuration must not trust tenant-only issuer %q", issuer)
+		}
+	}
+
+	workload := tenantPrefix + "/ffffffff-eeee-dddd-cccc-bbbbbbbbbbb0"
+	if _, ok := cfg.GetIssuer(workload); !ok {
+		t.Errorf("shipped configuration must trust complete workload issuer %q", workload)
+	}
+}
+
+func TestGetVerifierUsesConfiguredIdentity(t *testing.T) {
+	const (
+		lookupName = "https://tenant-prefix.example.com"
+		identity   = lookupName + "/workload-id"
+	)
+	cache, err := lru.New2Q[string, []*verifierWithConfig](100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &oidc.Config{ClientID: "sigstore"}
+	verifier := oidc.NewVerifier(identity, &mockKeySet{}, cfg)
+	fc := &FulcioConfig{
+		OIDCIssuers: map[string]OIDCIssuer{
+			lookupName: {
+				IssuerURL: identity,
+				ClientID:  "sigstore",
+			},
+		},
+		verifiers: map[string][]*verifierWithConfig{
+			identity: {
+				{
+					Config:          cfg,
+					IDTokenVerifier: verifier,
+				},
+			},
+		},
+		lru: cache,
+	}
+
+	// A lookup name that is not the configured identity must not select a
+	// verifier for the real issuer.
+	if _, ok := fc.GetVerifier(lookupName); ok {
+		t.Fatal("tenant prefix lookup name must not resolve to the workload verifier")
+	}
+
+	got, ok := fc.GetVerifier(identity)
+	if !ok {
+		t.Fatal("expected verifier for the configured issuer identity")
+	}
+	if !reflect.DeepEqual(got, verifier) {
+		t.Fatal("got unexpected verifier")
+	}
+}
+
 func TestValidateConfig(t *testing.T) {
 	tests := map[string]struct {
 		Config    *FulcioConfig

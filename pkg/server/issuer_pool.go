@@ -32,7 +32,10 @@ import (
 
 func NewIssuerPool(cfg *config.FulcioConfig) identity.IssuerPool {
 	var ip identity.IssuerPool
-	for _, i := range cfg.OIDCIssuers {
+	for key, i := range cfg.OIDCIssuers {
+		if i.IssuerURL == "" {
+			i.IssuerURL = key
+		}
 		iss := getIssuer("", i)
 		if iss != nil {
 			ip = append(ip, iss)

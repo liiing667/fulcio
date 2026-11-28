@@ -56,15 +56,48 @@ type verifierWithConfig struct {
 type bearerTokenTransport struct {
 	Transport http.RoundTripper
 	Token     string
+	IssuerURL string
 }
 
 func (t *bearerTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 
+	// Only allow requests to the issuer endpoint that was selected from the
+	// Fulcio configuration.  In particular, do not forward the service-account
+	// token (or discovery/JWKS traffic) to an arbitrary host returned by OIDC
+	// discovery.
+	issuerURL, err := url.Parse(t.IssuerURL)
+	if err != nil {
+		return nil, err
+	}
+	if !sameHost(req.URL, issuerURL) {
+		return nil, fmt.Errorf("request URL host %s does not match issuer URL host %s", req.URL.Host, issuerURL.Host)
+	}
 	if req.URL.Scheme == "https" {
 		req.Header.Set("Authorization", "Bearer "+t.Token)
 	}
 	return t.Transport.RoundTrip(req)
+}
+
+func sameHost(a, b *url.URL) bool {
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 type FulcioConfig struct {
@@ -207,6 +240,22 @@ func (fc *FulcioConfig) GetIssuer(issuerURL string) (OIDCIssuer, bool) {
 	return OIDCIssuer{}, false
 }
 
+// isConfiguredOIDCIssuer reports whether issuerURL is the endpoint of a
+// statically configured OIDC issuer.  Lookups normally use the map key, but
+// also honor the issuer-url field because that is the endpoint used for
+// discovery and credential checks.
+func (fc *FulcioConfig) isConfiguredOIDCIssuer(issuerURL string) bool {
+	if _, ok := fc.OIDCIssuers[issuerURL]; ok {
+		return true
+	}
+	for _, iss := range fc.OIDCIssuers {
+		if iss.IssuerURL == issuerURL {
+			return true
+		}
+	}
+	return false
+}
+
 // GetVerifier fetches a token verifier for the given `issuerURL`
 // coming from an incoming OIDC token.  If no matching configuration
 // is found, then it returns `false`.
@@ -215,6 +264,7 @@ func (fc *FulcioConfig) GetVerifier(issuerURL string, opts ...InsecureOIDCConfig
 	if !ok {
 		return nil, false
 	}
+	issuerURL = iss.IssuerURL
 	cfg := &oidc.Config{ClientID: iss.ClientID}
 	for _, o := range opts {
 		o(cfg)
@@ -325,7 +375,7 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 	}
 
 	_, hasK8SIssuer := fc.GetIssuer(k8sIssuerURL)
-	_, isConfiguredOIDCIssuer := fc.OIDCIssuers[iss.IssuerURL]
+	isConfiguredOIDCIssuer := fc.isConfiguredOIDCIssuer(iss.IssuerURL)
 	isTrustedK8sIssuer := iss.Type == IssuerTypeKubernetes && hasK8SIssuer && (isConfiguredOIDCIssuer || iss.IssuerURL == k8sIssuerURL)
 	if isTrustedK8sIssuer {
 		// Add the Kubernetes cluster's CA to the client's CA pool
@@ -345,6 +395,7 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 				return &bearerTokenTransport{
 					Transport: transport,
 					Token:     string(tokenBytes),
+					IssuerURL: iss.IssuerURL,
 				}
 			}
 		} else {
@@ -849,9 +900,10 @@ var (
 // getSafeDialer returns a net.Dialer that restricts connections to private, loopback,
 // link-local, and custom blocked IP addresses to prevent SSRF vulnerabilities when
 // fetching OIDC discovery documents and JWKS endpoints.
-// If the configured issuer URL is explicitly a local development hostname, loopback IP
-// restrictions are bypassed. If allowPrivate is true (for statically configured OIDCIssuers
-// and trusted Kubernetes issuers), private IP ranges are permitted unless matched by blockedCIDRs.
+// If allowPrivate is true (for statically configured OIDCIssuers and trusted Kubernetes
+// issuers), loopback and private IP ranges are permitted unless matched by blockedCIDRs.
+// Meta-issuer matches are not explicitly configured endpoints, so they must not be able
+// to use the local-development loopback exemption.
 // Any IP matching allowedCIDRs (and not matched by blockedCIDRs) is permitted, overriding
 // the hardcoded restrictions.
 func getSafeDialer(issURL string, allowPrivate bool, blockedCIDRs, allowedCIDRs []*net.IPNet) (*net.Dialer, error) {
@@ -860,7 +912,7 @@ func getSafeDialer(issURL string, allowPrivate bool, blockedCIDRs, allowedCIDRs 
 		return nil, err
 	}
 	h := u.Hostname()
-	allowLoopback := (h == "127.0.0.1" || h == "localhost" || h == "::1")
+	allowLoopback := allowPrivate && (h == "127.0.0.1" || h == "localhost" || h == "::1")
 
 	return &net.Dialer{
 		Timeout:   30 * time.Second,

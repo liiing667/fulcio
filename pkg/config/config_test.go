@@ -807,6 +807,42 @@ func TestToIssuers(t *testing.T) {
 	}
 }
 
+func TestIssuerConfigUsesConfiguredEndpoint(t *testing.T) {
+	const (
+		tokenIssuer   = "https://issuer.example.com"
+		configuredURL = "https://actual-issuer.example.com"
+	)
+	fc := &FulcioConfig{
+		OIDCIssuers: map[string]OIDCIssuer{
+			tokenIssuer: {
+				IssuerURL: configuredURL,
+				ClientID:  "sigstore",
+				Type:      IssuerTypeEmail,
+			},
+		},
+	}
+
+	got, ok := fc.GetIssuer(tokenIssuer)
+	if !ok {
+		t.Fatal("expected to get issuer")
+	}
+	if got.IssuerURL != configuredURL {
+		t.Fatalf("expected configured issuer URL %q, got %q", configuredURL, got.IssuerURL)
+	}
+
+	issuers := fc.ToIssuers()
+	if len(issuers) != 1 {
+		t.Fatalf("expected one issuer, got %d", len(issuers))
+	}
+	if gotURL := issuers[0].GetIssuerUrl(); gotURL != configuredURL {
+		t.Fatalf("expected advertised issuer URL %q, got %q", configuredURL, gotURL)
+	}
+
+	if !fc.isConfiguredOIDCIssuer(configuredURL) {
+		t.Fatalf("expected configured endpoint %q to be trusted", configuredURL)
+	}
+}
+
 func TestVerifierCache(t *testing.T) {
 	cache, err := lru.New2Q[string, []*verifierWithConfig](100 /* size */)
 	if err != nil {
@@ -1273,20 +1309,34 @@ func TestBearerTokenTransport_MockRoundTripperAttachesToken(t *testing.T) {
 	transport := &bearerTokenTransport{
 		Transport: mockTransport,
 		Token:     "super-secret-token",
+		IssuerURL: "https://kubernetes.default.svc",
 	}
 
 	tests := []struct {
 		host                 string
 		authorizationPresent bool
+		wantError            bool
 	}{
-		{"https://kubernetes.default.svc", true},
-		{"https://api.cluster.example.com:6443", true},
-		{"http://api.cluster.example.com:8080", false},
+		{"https://kubernetes.default.svc", true, false},
+		{"https://kubernetes.default.svc:443", true, false},
+		{"http://kubernetes.default.svc", false, true},
+		{"https://api.cluster.example.com:6443", false, true},
+		{"https://kubernetes.default.svc:8443", false, true},
+		{"http://api.cluster.example.com:8080", false, true},
 	}
 	for _, test := range tests {
 		mockTransport.lastHeaders = nil
 		req, _ := http.NewRequest("GET", test.host+"/some-endpoint", nil)
 		_, err := transport.RoundTrip(req)
+		if test.wantError {
+			if err == nil {
+				t.Errorf("expected error for request to %s, got nil", test.host)
+			}
+			if mockTransport.lastHeaders != nil {
+				t.Errorf("request to %s should not have reached the transport", test.host)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("unexpected error for request to %s: %v", test.host, err)
 		}
@@ -1397,10 +1447,12 @@ func TestGetVerifier_MetaIssuerK8sTokenNotLeaked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fetch verifier for the external meta-issuer server URL
+	// Fetch verifier for the external meta-issuer server URL. The URL points at
+	// loopback, but a meta issuer cannot turn that into an explicitly configured
+	// endpoint, so discovery must be rejected before a request is made.
 	_, ok := fc.GetVerifier(server.URL)
-	if !ok {
-		t.Fatal("expected to get verifier")
+	if ok {
+		t.Fatal("vulnerability: loopback meta-issuer URL was accepted")
 	}
 
 	if authorized.Load() {
@@ -1773,18 +1825,32 @@ func TestSafeDialer(t *testing.T) {
 			wantError:    true,
 		},
 		{
-			name:         "Allowed loopback IP for local testing issuer",
+			name:         "Allowed loopback IP for configured local issuer",
 			issuer:       "http://127.0.0.1:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			targetURL:    "127.0.0.1:80",
 			wantError:    false,
 		},
 		{
-			name:         "Allowed IPv6 loopback IP for local IPv6 testing issuer",
+			name:         "Allowed IPv6 loopback IP for configured local issuer",
 			issuer:       "http://[::1]:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			targetURL:    "[::1]:80",
 			wantError:    false,
+		},
+		{
+			name:         "Blocked loopback IP for untrusted issuer",
+			issuer:       "https://127.0.0.1:5555",
+			allowPrivate: false,
+			targetURL:    "127.0.0.1:80",
+			wantError:    true,
+		},
+		{
+			name:         "Blocked IPv6 loopback IP for untrusted issuer",
+			issuer:       "https://[::1]:5555",
+			allowPrivate: false,
+			targetURL:    "[::1]:80",
+			wantError:    true,
 		},
 		{
 			name:         "Local testing issuer still blocks link-local IP",
@@ -1825,9 +1891,9 @@ func TestSafeDialer(t *testing.T) {
 			wantError:    true,
 		},
 		{
-			name:         "Loopback stays allowed when the deny list does not cover it",
+			name:         "Loopback stays allowed for configured issuer when the deny list does not cover it",
 			issuer:       "http://localhost:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			blockedCIDRs: []string{"198.51.100.0/24"},
 			targetURL:    "127.0.0.1:80",
 			wantError:    false,

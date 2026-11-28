@@ -497,6 +497,70 @@ func TestValidateConfig(t *testing.T) {
 	}
 }
 
+func TestValidateConfigCACert(t *testing.T) {
+	caPEM, _, err := createServerTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	validCA := caPEM.String()
+	corruptBlock := "-----BEGIN CERTIFICATE-----\n!corrupt\n-----END CERTIFICATE-----\n"
+	keyBlock := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("not-a-cert")}))
+
+	tests := map[string]struct {
+		caCert    string
+		wantError bool
+	}{
+		"valid CA certificate":        {validCA, false},
+		"valid CA certificate bundle": {validCA + "\n" + validCA, false},
+		"garbage only":                {corruptBlock, true},
+		"valid plus garbage":          {validCA + corruptBlock, true},
+		"garbage plus valid":          {corruptBlock + validCA, true},
+		"valid plus trailing text":    {validCA + "oops", true},
+		"non-certificate PEM block":   {keyBlock, true},
+		"truncated PEM":               {validCA[:len(validCA)/2], true},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := &FulcioConfig{
+				OIDCIssuers: map[string]OIDCIssuer{
+					"issuer.example.com": {
+						IssuerURL: "issuer.example.com",
+						ClientID:  "foo",
+						Type:      IssuerTypeEmail,
+						CACert:    test.caCert,
+					},
+				},
+			}
+			err := validateConfig(cfg)
+			if err != nil && !test.wantError {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if err == nil && test.wantError {
+				t.Error("expected error")
+			}
+
+			// The meta issuer path must apply the same strict parsing.
+			metaCfg := &FulcioConfig{
+				MetaIssuers: map[string]OIDCIssuer{
+					"*.example.com": {
+						ClientID: "foo",
+						Type:     IssuerTypeEmail,
+						CACert:   test.caCert,
+					},
+				},
+			}
+			err = validateConfig(metaCfg)
+			if err != nil && !test.wantError {
+				t.Errorf("meta issuer: unexpected error: %v", err)
+			}
+			if err == nil && test.wantError {
+				t.Error("meta issuer: expected error")
+			}
+		})
+	}
+}
+
 func Test_isURISubjectAllowed(t *testing.T) {
 	tests := []struct {
 		name    string

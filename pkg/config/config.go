@@ -16,10 +16,12 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -319,6 +321,51 @@ func noRedirectClient(client *http.Client) *http.Client {
 	return client
 }
 
+// parseCACertificates strictly parses a PEM-encoded bundle of CA
+// certificates. Unlike x509.CertPool.AppendCertsFromPEM, it rejects bundles
+// that contain anything other than well-formed CERTIFICATE blocks, so a
+// malformed CA certificate cannot silently slip into the TLS trust set.
+// The same parsing is used both when validating the configuration and when
+// building the OIDC HTTP client's TLS trust set, so that both operate on
+// the same set of valid CA certificates.
+func parseCACertificates(pemData string) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+	rest := []byte(pemData)
+	for {
+		rest = bytes.TrimSpace(rest)
+		if len(rest) == 0 {
+			break
+		}
+		// pem.Decode silently skips over malformed blocks and other
+		// non-PEM data, so verify the remainder starts a PEM block and
+		// that exactly one block is consumed on each iteration.
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN ")) {
+			return nil, errors.New("unexpected data before PEM block")
+		}
+		before := rest
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			return nil, errors.New("invalid PEM block")
+		}
+		if consumed := before[:len(before)-len(rest)]; bytes.Count(consumed, []byte("-----BEGIN ")) != 1 {
+			return nil, errors.New("malformed PEM block in CA certificates")
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("unexpected PEM block type %q, expected CERTIFICATE", block.Type)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse CA certificate: %w", err)
+		}
+		certs = append(certs, cert)
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("no CA certificates found")
+	}
+	return certs, nil
+}
+
 func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error) {
 	transportProvider := func(transport *http.Transport) http.RoundTripper {
 		return transport
@@ -370,12 +417,16 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 	transport.DialContext = d.DialContext
 
 	if iss.CACert != "" {
+		certs, err := parseCACertificates(iss.CACert)
+		if err != nil {
+			return nil, fmt.Errorf("invalid custom CA cert for issuer URL %q: %w", iss.IssuerURL, err)
+		}
 		rootCAs, _ := x509.SystemCertPool()
 		if rootCAs == nil {
 			rootCAs = x509.NewCertPool()
 		}
-		if ok := rootCAs.AppendCertsFromPEM([]byte(iss.CACert)); !ok {
-			return nil, fmt.Errorf("failed to append custom CA cert for issuer URL %q", iss.IssuerURL)
+		for _, cert := range certs {
+			rootCAs.AddCert(cert)
 		}
 
 		transport.TLSClientConfig = &tls.Config{
@@ -470,9 +521,8 @@ func validateConfig(conf *FulcioConfig) error {
 
 	for _, issuer := range conf.OIDCIssuers {
 		if issuer.CACert != "" {
-			rootCAs := x509.NewCertPool()
-			if ok := rootCAs.AppendCertsFromPEM([]byte(issuer.CACert)); !ok {
-				return fmt.Errorf("failed to parse CA certificate for issuer %s", issuer.IssuerURL)
+			if _, err := parseCACertificates(issuer.CACert); err != nil {
+				return fmt.Errorf("failed to parse CA certificate for issuer %s: %w", issuer.IssuerURL, err)
 			}
 		}
 
@@ -554,9 +604,8 @@ func validateConfig(conf *FulcioConfig) error {
 
 	for _, metaIssuer := range conf.MetaIssuers {
 		if metaIssuer.CACert != "" {
-			rootCAs := x509.NewCertPool()
-			if ok := rootCAs.AppendCertsFromPEM([]byte(metaIssuer.CACert)); !ok {
-				return fmt.Errorf("failed to parse CA certificate for meta issuer %s", metaIssuer.IssuerURL)
+			if _, err := parseCACertificates(metaIssuer.CACert); err != nil {
+				return fmt.Errorf("failed to parse CA certificate for meta issuer %s: %w", metaIssuer.IssuerURL, err)
 			}
 		}
 

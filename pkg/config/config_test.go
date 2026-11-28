@@ -807,6 +807,63 @@ func TestToIssuers(t *testing.T) {
 	}
 }
 
+func TestIsConfiguredOIDCIssuer(t *testing.T) {
+	const configured = "https://configured.example.com"
+	fc := &FulcioConfig{
+		OIDCIssuers: map[string]OIDCIssuer{
+			configured: {IssuerURL: configured},
+		},
+		MetaIssuers: map[string]OIDCIssuer{
+			"https://*.example.com/id/*": {Type: IssuerTypeKubernetes},
+		},
+	}
+
+	if !fc.isConfiguredOIDCIssuer(configured) {
+		t.Fatalf("expected %q to be a persisted issuer", configured)
+	}
+
+	// A URL matched through a meta issuer is not persisted, so it must not gain
+	// the network-egress or credential-transport privileges of one.
+	got, ok := fc.GetIssuer("https://tenant.example.com/id/123")
+	if !ok {
+		t.Fatal("expected meta issuer match")
+	}
+	if fc.isConfiguredOIDCIssuer(got.IssuerURL) {
+		t.Fatalf("meta issuer %q must not be treated as persisted", got.IssuerURL)
+	}
+}
+
+func TestSameHost(t *testing.T) {
+	tests := []struct {
+		name string
+		a    string
+		b    string
+		want bool
+	}{
+		{name: "identical", a: "https://example.com", b: "https://example.com", want: true},
+		{name: "default https port", a: "https://example.com", b: "https://example.com:443", want: true},
+		{name: "explicit port", a: "https://example.com:8443", b: "https://example.com:8443", want: true},
+		{name: "different port", a: "https://example.com", b: "https://example.com:8443", want: false},
+		{name: "different host", a: "https://example.com", b: "https://evil.example.com", want: false},
+		{name: "case insensitive host", a: "https://Example.COM", b: "https://example.com", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := url.Parse(tt.a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := url.Parse(tt.b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := sameHost(a, b); got != tt.want {
+				t.Fatalf("sameHost(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestVerifierCache(t *testing.T) {
 	cache, err := lru.New2Q[string, []*verifierWithConfig](100 /* size */)
 	if err != nil {
@@ -1273,20 +1330,34 @@ func TestBearerTokenTransport_MockRoundTripperAttachesToken(t *testing.T) {
 	transport := &bearerTokenTransport{
 		Transport: mockTransport,
 		Token:     "super-secret-token",
+		IssuerURL: "https://kubernetes.default.svc",
 	}
 
 	tests := []struct {
 		host                 string
 		authorizationPresent bool
+		wantError            bool
 	}{
-		{"https://kubernetes.default.svc", true},
-		{"https://api.cluster.example.com:6443", true},
-		{"http://api.cluster.example.com:8080", false},
+		{"https://kubernetes.default.svc", true, false},
+		{"https://kubernetes.default.svc:443", true, false},
+		{"http://kubernetes.default.svc", false, true},
+		{"https://api.cluster.example.com:6443", false, true},
+		{"https://kubernetes.default.svc:8443", false, true},
+		{"http://api.cluster.example.com:8080", false, true},
 	}
 	for _, test := range tests {
 		mockTransport.lastHeaders = nil
 		req, _ := http.NewRequest("GET", test.host+"/some-endpoint", nil)
 		_, err := transport.RoundTrip(req)
+		if test.wantError {
+			if err == nil {
+				t.Errorf("expected error for request to %s, got nil", test.host)
+			}
+			if mockTransport.lastHeaders != nil {
+				t.Errorf("request to %s should not have reached the transport", test.host)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("unexpected error for request to %s: %v", test.host, err)
 		}
@@ -1397,10 +1468,12 @@ func TestGetVerifier_MetaIssuerK8sTokenNotLeaked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fetch verifier for the external meta-issuer server URL
+	// Fetch verifier for the external meta-issuer server URL. The URL points at
+	// loopback, but a meta issuer cannot turn that into an explicitly configured
+	// endpoint, so discovery must be rejected before a request is made.
 	_, ok := fc.GetVerifier(server.URL)
-	if !ok {
-		t.Fatal("expected to get verifier")
+	if ok {
+		t.Fatal("vulnerability: loopback meta-issuer URL was accepted")
 	}
 
 	if authorized.Load() {
@@ -1773,18 +1846,32 @@ func TestSafeDialer(t *testing.T) {
 			wantError:    true,
 		},
 		{
-			name:         "Allowed loopback IP for local testing issuer",
+			name:         "Allowed loopback IP for configured local issuer",
 			issuer:       "http://127.0.0.1:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			targetURL:    "127.0.0.1:80",
 			wantError:    false,
 		},
 		{
-			name:         "Allowed IPv6 loopback IP for local IPv6 testing issuer",
+			name:         "Allowed IPv6 loopback IP for configured local issuer",
 			issuer:       "http://[::1]:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			targetURL:    "[::1]:80",
 			wantError:    false,
+		},
+		{
+			name:         "Blocked loopback IP for untrusted issuer",
+			issuer:       "https://127.0.0.1:5555",
+			allowPrivate: false,
+			targetURL:    "127.0.0.1:80",
+			wantError:    true,
+		},
+		{
+			name:         "Blocked IPv6 loopback IP for untrusted issuer",
+			issuer:       "https://[::1]:5555",
+			allowPrivate: false,
+			targetURL:    "[::1]:80",
+			wantError:    true,
 		},
 		{
 			name:         "Local testing issuer still blocks link-local IP",
@@ -1803,7 +1890,7 @@ func TestSafeDialer(t *testing.T) {
 		{
 			name:         "Local testing issuer still blocks a loopback IP in blockedCIDRs",
 			issuer:       "http://localhost:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			blockedCIDRs: []string{"127.0.0.0/8"},
 			targetURL:    "127.0.0.1:80",
 			wantError:    true,
@@ -1811,7 +1898,7 @@ func TestSafeDialer(t *testing.T) {
 		{
 			name:         "Local testing issuer still blocks a single blocked loopback address",
 			issuer:       "http://127.0.0.1:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			blockedCIDRs: []string{"127.0.0.1"},
 			targetURL:    "127.0.0.1:80",
 			wantError:    true,
@@ -1819,15 +1906,15 @@ func TestSafeDialer(t *testing.T) {
 		{
 			name:         "Local IPv6 testing issuer still blocks a loopback IP in blockedCIDRs",
 			issuer:       "http://[::1]:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			blockedCIDRs: []string{"::1/128"},
 			targetURL:    "[::1]:80",
 			wantError:    true,
 		},
 		{
-			name:         "Loopback stays allowed when the deny list does not cover it",
+			name:         "Loopback stays allowed for configured issuer when the deny list does not cover it",
 			issuer:       "http://localhost:5555",
-			allowPrivate: false,
+			allowPrivate: true,
 			blockedCIDRs: []string{"198.51.100.0/24"},
 			targetURL:    "127.0.0.1:80",
 			wantError:    false,
